@@ -2,11 +2,11 @@
 
 Crowd-crush prediction and mitigation tooling for multi-stage music festivals. PLUR simulates how an audience moves through a venue over a full event day, finds where and when dangerous density forms, and gives event-ops teams interactive controls — barriers, amenity placement, and the set-times grid itself — to reduce risk before the gates open.
 
-Built over a two-day hackathon (June 2026) for the Ddoski's Lab + Anthropic + Most Technical tracks. Bundled test venue: **HARD Summer 2025, Hollywood Park / SoFi Stadium grounds, Inglewood CA** (5 mapped stages, 80k capacity).
+Built over a two-day hackathon (UC Berkeley AI Hackathon, June 2026) for the Ddoski's Lab + Anthropic + Most Technical tracks, then audited, benchmarked and fixed in September 2026. Bundled test venue: **HARD Summer 2025, Hollywood Park / SoFi Stadium grounds, Inglewood CA** (5 mapped stages, 80k capacity).
 
 > **Disclaimer:** PLUR is a planning and decision-support prototype. It is not a validated or certified life-safety system. Every recommendation it produces must be reviewed by qualified event-safety professionals.
 
-**Measured on one 8-core desktop:** a full 10-hour event day with 8,000 agents resolves **340.9 M agent-force evaluations in 295 s** (122× faster than real time). The CSR spatial hash beats an all-pairs kernel by **135×** at 8,000 agents while agreeing to 2 × 10⁻¹⁶ relative error, and numba JIT gives **200×** over the same algorithm in pure Python. Full methodology, reproduction steps, and the less flattering numbers are in [PLUR_BENCHMARKS.md](PLUR_BENCHMARKS.md).
+**Measured on one 8-core desktop:** a 10-hour simulated day (gates open through egress) with 8,000 agents resolves **340.9 M agent-force evaluations in 295 s** (122× faster than real time). The CSR spatial hash beats an all-pairs kernel by **135×** at 8,000 agents while agreeing to 2 × 10⁻¹⁶ relative error, and numba JIT gives **200×** over the same algorithm in pure Python. Full methodology, reproduction steps, and the less flattering numbers are in [PLUR_BENCHMARKS.md](PLUR_BENCHMARKS.md).
 
 ---
 
@@ -18,9 +18,9 @@ Built over a two-day hackathon (June 2026) for the Ddoski's Lab + Anthropic + Mo
 
 **Find hotspots** — Peak per-cell density is tracked across the whole run, weighted by corridor narrowness, masked against expected crowding (stage fronts, gate apron, walls), then clustered into a short list of flagged locations.
 
-**Intervene** — Draw barriers directly on the map and drag, resize, or rotate them; they are rasterized into the occupancy grid on the next run. Drag restrooms, water stations, and bars to new positions and re-run.
+**Intervene** — Draw barriers directly on the map and drag, resize, or rotate them; they are rasterized into the occupancy grid on the next run. Drag restrooms, water stations, and bars to new positions; those positions are saved with the project and fed to the safety briefing (the simulation itself still uses the facility positions in the venue GeoJSON).
 
-**Optimize the schedule** — Submit the set-times grid to a local-search optimizer that permutes unlocked artists across stage/time slots, scoring thousands of candidates against the macroscopic crowd model. Locked slots are never moved.
+**Optimize the schedule** — Submit the set-times grid to a local-search optimizer that swaps unlocked artists between slots and relocates them into empty slots, scoring about 2,000 candidates against the macroscopic crowd model. Locked slots are never moved.
 
 **Brief** — Generate a plain-text, Claude-authored pre-event safety briefing: risk windows, stage-by-stage assessment, ops recommendations, and specific amenity-repositioning advice based on current facility coordinates.
 
@@ -90,11 +90,11 @@ Peak instantaneous density (people/m2) is tracked per cell across every bin. Fla
 - **Threshold** — weighted score above the user's red-density setting (default 6.0)
 - **Clustering** — density-weighted centroids within 30 m, then iterative merging until no two centroids are within 100 m, capped at 8
 
-Reported hotspot density is scaled by a 0.56 calibration factor to compensate for grid-cell point-sampling bias; `peak_pressure` is reported as a derived `0.3 * density` display value.
+Density is measured with a Gaussian kernel: each agent's represented headcount is spread over a 2 m (sigma) kernel and divided by the share of the kernel that lands on walkable ground, so narrow corridors are not understated. Reported `peak_density` is that value in people/m2 with no scaling factor; `peak_pressure` is a derived `0.3 * density` display value.
 
 ### 6. Schedule optimizer (`backend/optimize/schedule.py`)
 
-Stochastic local search over slot permutations. Each move swaps the `(stage, start, end)` triple between two eligible entries. Per iteration it samples 20 candidate swaps, scores them all in parallel, and accepts the best if it beats the incumbent — 100 iterations, so up to ~2000 macro-model evaluations per request.
+Stochastic local search. Each candidate is either a **relocation** of one eligible act into an empty `(stage, start, end)` slot of the schedule grid (40% of candidates, when empty slots exist) or a **swap** of the slot triple between two eligible entries. Per iteration it builds 20 candidates from the incumbent, scores them, and accepts the best only if it strictly beats the incumbent — 100 iterations, so 2,000 macro-model evaluations per request. Relocation matters: swaps alone only permute which artist holds which occupied slot, which cannot change concurrency; adding it took risk reduction on the benchmark fixture from 2.96% to 29.49%.
 
 Eligibility: `locked=True` entries and named headliners are never moved; auto-filled entries (`manual=False`) get 3x sampling weight, so the optimizer prefers rearranging what the machine placed over what a human placed.
 
@@ -118,7 +118,7 @@ Both degrade to deterministic placeholder text when `ANTHROPIC_API_KEY` is absen
 
 ## Distributed execution
 
-`backend/cluster.py` is a dual-mode dispatcher. If `DASK_SCHEDULER` is set it connects a `dask.distributed.Client`; if it is unset, empty, or the connection fails, everything runs in-process on the coordinator. The deployment target is an ESXi cluster of 5-6 Ubuntu VMs at 8 vCPUs each (about 44 cores, the ESXi per-host licensing cap), one coordinator running FastAPI plus the Dask scheduler, the rest running `dask worker --nworkers 8 --nthreads 1`.
+`backend/cluster.py` is a dual-mode dispatcher. If `DASK_SCHEDULER` is set it connects a `dask.distributed.Client`; if it is unset, empty, or the connection fails, everything runs in-process on the coordinator. During the hackathon this ran against a ~44-core Dask cluster of Ubuntu VMs on ESXi (one coordinator running FastAPI plus the scheduler, the rest running `dask worker --nworkers 8 --nthreads 1`). That cluster no longer exists, and every figure in [PLUR_BENCHMARKS.md](PLUR_BENCHMARKS.md) is single-node; distributed mode has not been benchmarked.
 
 What the cluster actually buys you:
 
@@ -230,8 +230,9 @@ Opens at `http://localhost:5173`. `/api/*` proxies to `http://localhost:8000` (o
 | `POST` | `/optimize_schedule` | Local-search optimizer plus Claude rationale |
 | `POST` | `/safety_briefing` | Claude safety briefing from macro risk windows |
 
-All three simulation routes accept an optional `project_id`. When set and that project has a stored GeoJSON, the venue is loaded from the project; otherwise `venue_id` selects a bundled venue.
 | `POST` | `/demand/scores` | Draw scores for a list of artist names (used by auto-fill) |
+
+All three simulation routes accept an optional `project_id`. When set and that project has a stored GeoJSON, the venue is loaded from the project; otherwise `venue_id` selects a bundled venue.
 
 ### `POST /simulate_festival`
 
@@ -277,10 +278,10 @@ Takes `setlist`, `sliders`, `peak_density`, `hotspots[]`, and `amenities[]` (`{ 
 **Project view** puts the deck.gl map behind a left control panel:
 
 - **Parameters** — hard capacity and a tickets-sold slider that flags over-capacity
-- **Risk Thresholds** — red density (sent to the backend as the hotspot cutoff)
+- **Risk Thresholds** — orange and red density (both sent to the backend; hotspots are flagged from orange upward and tagged orange or red)
 - **Schedule** — reopen the set-times grid; double-click a slot to lock it against the optimizer, and locked artists are passed as headliners
 - **Barriers** — click *Place Barrier* then click the map; select to drag, resize from corner handles, or rotate. Barriers persist to the project and become obstacles on the next run.
-- **Amenities** — restrooms, water stations, and bars as draggable dots; positions feed both the simulation's attractor set and the Claude briefing
+- **Amenities** — restrooms, water stations, and bars as draggable dots; positions are saved with the project and feed the Claude briefing (not the simulation)
 - **Optimize** — runs the scheduler and shows risk before/after, a change list, and the Claude rationale, with accept-or-discard
 - **Safety Briefing** — generates the Claude pre-event briefing
 - **Layers** — toggle heatmap, individual agents (colored by speed), and hotspot rings
@@ -331,7 +332,7 @@ Both the orange and red thresholds are sent to the backend. Hotspots are detecte
 
 | Layer | |
 |---|---|
-| Frontend | React 19, Vite 8, React Router 7, deck.gl 9 (`ScatterplotLayer`, `PolygonLayer`, `PathLayer`, `TextLayer`, `HeatmapLayer`), MapLibre GL 5 via react-map-gl |
+| Frontend | React 19, Vite 8, React Router 7, deck.gl 9 (`ScatterplotLayer`, `PolygonLayer`, `TextLayer`, `HeatmapLayer`), MapLibre GL 5 via react-map-gl |
 | Backend | Python 3.12, FastAPI, uvicorn, Pydantic |
 | Numerics | numpy, scipy (`distance_transform_edt`, `uniform_filter`, `label`), numba JIT |
 | GIS | shapely 2.x vectorized ops, pyproj |
@@ -353,4 +354,8 @@ Measured rather than guessed — see [PLUR_BENCHMARKS.md](PLUR_BENCHMARKS.md) §
 - **Sim payloads get large** — 49 MB of JSON agent coordinates at 8,000 agents, held in Redis and shipped to the browser. Binary framing or downsampling is the first thing needed to scale.
 - The map has no satellite or street basemap — it renders venue geometry over a flat dark background. Adding a raster tile source to the MapLibre style is a small change.
 - Nothing is calibrated against real crowd data. Treat every output as directional, not predictive.
+- **Amenity drags don't reach the simulation.** `/simulate_festival` takes no amenity list and uses the venue GeoJSON's facility positions.
+- **Auto-fill sorts slot times as strings,** so for a lineup that runs past midnight the 00:00–02:00 slots fill first, with the lowest-draw acts.
+- **The UI doesn't send `manual`/`locked` flags to the optimizer** (locked artists go as `headliners` instead), so the 3x preference for auto-filled acts only applies to direct API calls. There is no agent-count control in the UI; it always requests `min(tickets_sold, 8000)` agents.
+- **No automated tests** on this branch.
 - `requirements.txt` is unpinned. Dask requires identical library versions across every node, so pin before deploying to a cluster.
