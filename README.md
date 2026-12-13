@@ -1,5 +1,7 @@
 # PLUR — Predictive Large-scale User Routing
 
+[![CI](https://github.com/Mherrr/PLUR/actions/workflows/ci.yml/badge.svg)](https://github.com/Mherrr/PLUR/actions/workflows/ci.yml)
+
 Crowd-crush prediction and mitigation tooling for multi-stage music festivals. PLUR simulates how an audience moves through a venue over a full event day, finds where and when dangerous density forms, and gives event-ops teams interactive controls — barriers, amenity placement, and the set-times grid itself — to reduce risk before the gates open.
 
 Built over a two-day hackathon (UC Berkeley AI Hackathon, June 2026) for the Ddoski's Lab + Anthropic + Most Technical tracks, then audited, benchmarked and fixed in September 2026. Bundled test venue: **HARD Summer 2025, Hollywood Park / SoFi Stadium grounds, Inglewood CA** (5 mapped stages, 80k capacity).
@@ -161,6 +163,31 @@ These files exist and are functional in isolation, but no route reaches them:
 - `backend/sim/risk.py` — a fuller risk analyzer with real pressure math (density times variance of local velocity, via `uniform_filter` over binned velocity moments), connected-component zone classification, and hotspot extraction. `festival.py` computes its own simpler hotspots inline instead.
 - `backend/optimize/mitigation.py` — `MitigationPlanner`, which suggests barrier segments at chokepoints and staff positions from a risk field. Barriers are currently placed by hand in the UI.
 - `MicroSim` class in `backend/sim/micro.py` — the windowed-simulation wrapper from the original two-tier design. `festival.py` imports its kernel and constants directly and runs the full day instead.
+
+---
+
+## Contributions after the hackathon
+
+The hackathon build was a three-person effort. Mher Sahakyan then audited, measured and fixed it (September–December 2026):
+
+- **Code audit, four bugs fixed** — the optimizer and briefing scored the bundled venue instead of a user's uploaded map; the briefing always received a peak density of 0.0; the orange threshold slider never reached the backend; the Claude model id was stale (now selects the text block explicitly and handles refusals).
+- **Benchmark suite** (`scripts/bench/`) covering the venue, kernel, full-day simulation, optimizer and live API; every number in [PLUR_BENCHMARKS.md](PLUR_BENCHMARKS.md) comes from it.
+- **Threading regression** found by measuring: joblib's thread backend made GIL-bound candidate scoring 1.96× slower than serial; the API now scores serially.
+- **Density estimator** — showed reported densities were a sampling artifact of the agent-count slider (every value an integer multiple of `scale / 2.25`) and replaced nearest-cell binning plus a 0.56 fudge factor with an edge-corrected Gaussian kernel: hotspots went from 28.0 to 7.8–9.5 p/m².
+- **Optimizer move set** — swaps alone cannot change concurrency, so relocation into empty slots was added, plus a guard for the no-API-key case where every draw is 0.5: risk reduction 2.96% → 29.49%, peak stage load 1.67× → 1.41× safe capacity, request latency 23.0 s → 12.7 s.
+- **Test suite and CI** — 19 pytest tests (venue rasterization, spatial hash vs all-pairs equivalence, contact forces, flow-field routing, end-to-end simulation on a small venue, barriers, determinism, macro model, optimizer locks and roster, demand scoring, draw fallback) and a GitHub Actions workflow that runs them and builds the frontend on every push.
+- **Documentation** — README and benchmarks rewritten to match the code.
+
+---
+
+## Testing
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest -q          # 19 tests, ~10 s; no Redis, API keys or network needed
+```
+
+CI (`.github/workflows/ci.yml`) runs the tests and a production frontend build on every push and pull request.
 
 ---
 
@@ -357,5 +384,5 @@ Measured rather than guessed — see [PLUR_BENCHMARKS.md](PLUR_BENCHMARKS.md) §
 - **Amenity drags don't reach the simulation.** `/simulate_festival` takes no amenity list and uses the venue GeoJSON's facility positions.
 - **Auto-fill sorts slot times as strings,** so for a lineup that runs past midnight the 00:00–02:00 slots fill first, with the lowest-draw acts.
 - **The UI doesn't send `manual`/`locked` flags to the optimizer** (locked artists go as `headliners` instead), so the 3x preference for auto-filled acts only applies to direct API calls. There is no agent-count control in the UI; it always requests `min(tickets_sold, 8000)` agents.
-- **No automated tests** on this branch.
+- **About 0.5% of agents never arrive.** The logistic arrival curve reaches 0.9945, not 1.0, at music end, and spawn counts are truncated.
 - `requirements.txt` is unpinned. Dask requires identical library versions across every node, so pin before deploying to a cluster.
